@@ -60,10 +60,20 @@ class DeviceInfo:
     sink_description: str
     format: AudioFormat
     active_job: Optional[ActiveJob]
+    # Per-side jobs. ``sides_known`` is False against a daemon that only
+    # reports the merged ``active_job``, which hides a sink recording whenever
+    # the source is busy.
+    source_job: Optional[ActiveJob] = None
+    sink_job: Optional[ActiveJob] = None
+    sides_known: bool = False
 
     @property
     def busy(self) -> bool:
         return self.active_job is not None
+
+    @property
+    def recording(self) -> bool:
+        return self.sink_job is not None and self.sink_job.kind == "Recording"
 
     @classmethod
     def from_json(cls, raw: Mapping[str, Any]) -> "DeviceInfo":
@@ -73,6 +83,9 @@ class DeviceInfo:
             sink_description=str(raw.get("sink_description", "")),
             format=AudioFormat.from_json(raw["format"]),
             active_job=ActiveJob.from_json(raw.get("active_job")),
+            source_job=ActiveJob.from_json(raw.get("source_job")),
+            sink_job=ActiveJob.from_json(raw.get("sink_job")),
+            sides_known="source_job" in raw or "sink_job" in raw,
         )
 
 

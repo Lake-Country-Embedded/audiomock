@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use audiomock_proto::audio::{OutputFormat, SampleFormat, WaveformKind};
-use audiomock_proto::device::StreamDirection;
+use audiomock_proto::device::{ActiveJob, StreamDirection};
 use audiomock_proto::protocol::{self, Request, Response};
 use gstreamer::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1130,6 +1130,65 @@ async fn test_concurrent_tone_and_record() -> Result<()> {
     })
     .await?;
 
+    Ok(())
+}
+
+/// Play and Record run on the pair's two independent nodes, so starting a
+/// Play during a Recording must leave the recording running. Status reports
+/// each side's job so a client can see that.
+#[tokio::test]
+async fn test_play_during_record_keeps_recording() -> Result<()> {
+    let (_guard, socket) = setup_daemon("play-during-record").await?;
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("tone.wav").to_str().unwrap().to_string();
+    let rec = dir.path().join("rec.wav").to_str().unwrap().to_string();
+    generate_test_wav(&wav, 440.0, 2.0, 48000)?;
+
+    let mut c = TestClient::connect(&socket).await?;
+    let resp = c
+        .send(&Request::Record {
+            device: "default".to_string(),
+            file_path: rec,
+            format: Some(OutputFormat::Wav),
+            duration_secs: None,
+            sample_rate: None,
+            channels: None,
+        })
+        .await?;
+    assert!(matches!(resp, Response::RecordStarted { .. }));
+
+    let mut c = TestClient::connect(&socket).await?;
+    let resp = c
+        .send(&Request::Play {
+            device: "default".to_string(),
+            file_path: wav,
+            loop_count: Some(0),
+            volume: 1.0,
+        })
+        .await?;
+    assert!(matches!(resp, Response::PlayStarted { .. }));
+
+    let mut c = TestClient::connect(&socket).await?;
+    let Response::Status { devices, .. } = c.send(&Request::Status).await? else {
+        panic!("expected Status");
+    };
+    let dev = devices.iter().find(|d| d.name == "default").unwrap();
+    assert!(
+        matches!(dev.source_job, Some(ActiveJob::Playback { .. })),
+        "source job: {:?}",
+        dev.source_job
+    );
+    assert!(
+        matches!(dev.sink_job, Some(ActiveJob::Recording { .. })),
+        "sink job: {:?}",
+        dev.sink_job
+    );
+
+    let mut c = TestClient::connect(&socket).await?;
+    c.send(&Request::Stop {
+        device: "default".to_string(),
+    })
+    .await?;
     Ok(())
 }
 

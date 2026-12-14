@@ -28,7 +28,16 @@ pub async fn run(socket_path: &str, json_output: bool) -> Result<()> {
                 println!("Device pairs: {}", devices.len());
                 for dev in &devices {
                     println!("  {} (source: {}, sink: {})", dev.name, dev.source_description, dev.sink_description);
-                    if let Some(ref job) = dev.active_job {
+                    if let Some(ref job) = dev.source_job {
+                        println!("    Source: {job:?}");
+                    }
+                    if let Some(ref job) = dev.sink_job {
+                        println!("    Sink: {job:?}");
+                    }
+                    if dev.source_job.is_none()
+                        && dev.sink_job.is_none()
+                        && let Some(ref job) = dev.active_job
+                    {
                         println!("    Active: {job:?}");
                     }
                 }
