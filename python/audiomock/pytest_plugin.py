@@ -7,10 +7,12 @@ available everywhere.
 exclusively linked to its PipeWire node, and torn down afterwards.
 
 The DUT's node name comes from the ``--audiomock-node`` option. Without it the
-plugin lists the running ``dut-*`` PipeWire nodes and uses the one derived
-from ``--host`` (``board-0001.local`` -> ``dut-board-0001``) if it
-exists, otherwise the only ``dut-*`` node running. With several candidates and
-no match it fails and lists them; pass ``--audiomock-node`` to pick one.
+plugin lists the running PipeWire nodes whose names start with the node prefix
+(``--audiomock-node-prefix`` or the ``audiomock_node_prefix`` ini value,
+``dut-`` by default) and uses the one derived from ``--host``
+(``board-0001.local`` -> ``dut-board-0001``) if it exists, otherwise the only
+such node running. With several candidates and no match it fails and lists
+them; pass ``--audiomock-node`` to pick one.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ import pytest
 
 from .client import AudioMock, AudioMockError, DaemonUnavailable
 from .protocol import default_socket_path
+
+DEFAULT_NODE_PREFIX = "dut-"
 
 
 def pytest_addoption(parser):
@@ -40,9 +44,22 @@ def pytest_addoption(parser):
         action="store",
         default=None,
         help="PipeWire node name of the DUT, e.g. dut-vm01. Defaults to the "
-             "dut-* node derived from --host if it is running, else the only "
-             "running dut-* node. Must be specific: the pattern is a substring "
+             "prefixed node derived from --host if it is running, else the only "
+             "running prefixed node. Must be specific: the pattern is a substring "
              "match, so 'qemu' matches every running emulator.",
+    )
+    group.addoption(
+        "--audiomock-node-prefix",
+        action="store",
+        default=None,
+        help="Prefix of the DUT PipeWire node names to look for when "
+             "--audiomock-node is not given (default: the audiomock_node_prefix "
+             "ini value, else 'dut-').",
+    )
+    parser.addini(
+        "audiomock_node_prefix",
+        "Prefix of the DUT PipeWire node names (default 'dut-').",
+        default=DEFAULT_NODE_PREFIX,
     )
 
 
@@ -86,17 +103,20 @@ def audiomock_daemon(audiomock_socket) -> AudioMock:
     return client
 
 
-DUT_NODE_PREFIX = "dut-"
+def node_prefix(config) -> str:
+    """``--audiomock-node-prefix``, else the ``audiomock_node_prefix`` ini value."""
+    return (config.getoption("--audiomock-node-prefix", default=None)
+            or config.getini("audiomock_node_prefix") or DEFAULT_NODE_PREFIX)
 
 
-def host_node_name(host: str) -> str:
+def host_node_name(host: str, prefix: str = DEFAULT_NODE_PREFIX) -> str:
     """``board-0001.local`` -> ``dut-board-0001``."""
     nickname = str(host).split(".")[0]
-    return nickname if nickname.startswith(DUT_NODE_PREFIX) else f"{DUT_NODE_PREFIX}{nickname}"
+    return nickname if nickname.startswith(prefix) else f"{prefix}{nickname}"
 
 
-def list_dut_nodes() -> List[str]:
-    """Names of the running ``dut-*`` PipeWire nodes, from their ports.
+def list_dut_nodes(prefix: str = DEFAULT_NODE_PREFIX) -> List[str]:
+    """Names of the running ``<prefix>*`` PipeWire nodes, from their ports.
 
     Uses ``pw-link``, the same port listing the daemon matches link patterns
     against. Raises ``RuntimeError`` when PipeWire cannot be queried.
@@ -114,33 +134,34 @@ def list_dut_nodes() -> List[str]:
             )
         for line in out.stdout.splitlines():
             node = line.strip().split(":", 1)[0]
-            if node.startswith(DUT_NODE_PREFIX):
+            if node.startswith(prefix):
                 nodes.add(node)
     return sorted(nodes)
 
 
-def select_dut_node(host: Optional[str], nodes: Iterable[str]) -> str:
-    """Pick the DUT node from the running ``dut-*`` nodes.
+def select_dut_node(host: Optional[str], nodes: Iterable[str],
+                    prefix: str = DEFAULT_NODE_PREFIX) -> str:
+    """Pick the DUT node from the running ``<prefix>*`` nodes.
 
     The node derived from ``host`` wins when it is running; otherwise a single
     running node is unambiguous. Anything else raises ``LookupError`` with a
     message naming the candidates.
     """
     nodes = sorted(set(nodes))
-    derived = host_node_name(host) if host else None
+    derived = host_node_name(host, prefix) if host else None
     if derived and derived in nodes:
         return derived
     if len(nodes) == 1:
         return nodes[0]
     if not nodes:
         raise LookupError(
-            "no dut-* PipeWire node is running"
+            f"no {prefix}* PipeWire node is running"
             + (f" (looked for {derived} from --host)" if derived else "")
             + ". Is the DUT running with audio enabled? Pass --audiomock-node "
             "to name its node explicitly."
         )
     raise LookupError(
-        f"several dut-* PipeWire nodes are running ({', '.join(nodes)})"
+        f"several {prefix}* PipeWire nodes are running ({', '.join(nodes)})"
         + (f" and none is {derived} (derived from --host)" if derived else "")
         + ". Pass --audiomock-node to pick the DUT."
     )
@@ -155,7 +176,8 @@ def resolve_node_name(config) -> str:
 
     host = config.getoption("--host", default=None)
     try:
-        return select_dut_node(host, list_dut_nodes())
+        prefix = node_prefix(config)
+        return select_dut_node(host, list_dut_nodes(prefix), prefix)
     except (LookupError, RuntimeError) as exc:
         pytest.fail(f"cannot infer the DUT's PipeWire node: {exc}")
 
@@ -169,9 +191,9 @@ def audiomock_node_name(request) -> str:
 def _assert_no_physical_audio(node_name: str) -> None:
     """Fail if the DUT is wired to real hardware.
 
-    Linking non-exclusively is only safe because a VM launcher points the
-    emulator at private null endpoints. Started by an older launcher (or by hand
-    without them), the DUT lands on the host's default sink and source instead:
+    Linking non-exclusively is only safe when the emulator is pointed at private
+    null endpoints (its own null sink and virtual source). Started without
+    them, the DUT lands on the host's default sink and source instead:
     the developer's microphone feeds the device under test, so room noise sits
     inside every input-level and silence assertion, and the device plays out of
     their speakers. That is a wrong answer, not a flaky one, so refuse rather
@@ -199,14 +221,14 @@ def _assert_no_physical_audio(node_name: str) -> None:
         pytest.fail(
             f"{node_name} is linked to physical audio hardware "
             f"({', '.join(sorted(set(physical)))}). The DUT must run on its own "
-            f"null endpoints: restart it with the VM launcher, which "
-            f"creates them. Measuring through the host's speakers and "
+            f"null endpoints: restart it with its own null sink and "
+            f"virtual source as QEMU's audio targets. Measuring through the host's speakers and "
             f"microphone would mix room noise into every capture."
         )
 
 
 @pytest.fixture(scope="session")
-def dut_audio(audiomock_daemon, audiomock_node_name) -> Iterator[AudioMock]:
+def dut_audio(request, audiomock_daemon, audiomock_node_name) -> Iterator[AudioMock]:
     """A device pair linked alongside the DUT's private null endpoints.
 
     Creates a pair named after the DUT node so concurrent DUTs do not collide,
@@ -214,9 +236,9 @@ def dut_audio(audiomock_daemon, audiomock_node_name) -> Iterator[AudioMock]:
 
     The link is deliberately **not** exclusive. It used to be, to stop
     WirePlumber routing the DUT to real speakers and a real microphone; that
-    job now belongs to a VM launcher, which gives each emulator its own
-    null sink and virtual source and names them as QEMU's targets, so no
-    physical device is ever in the path.
+    job belongs to whatever starts the emulator: give each one its own null
+    sink and virtual source and name them as QEMU's targets, so no physical
+    device is ever in the path.
 
     Exclusivity actively broke things once that was in place. It tore down the
     null-endpoint links, and `unlink()` at session teardown left the emulator's
@@ -230,7 +252,10 @@ def dut_audio(audiomock_daemon, audiomock_node_name) -> Iterator[AudioMock]:
     unlinked pair still produces valid all-zero recordings, and a test that
     "passes" on silence is worse than one that errors.
     """
-    device = audiomock_node_name.replace("dut-", "") or "dut"
+    prefix = node_prefix(request.config)
+    device = audiomock_node_name[len(prefix):] if audiomock_node_name.startswith(prefix) \
+        else audiomock_node_name
+    device = device or "dut"
     client = AudioMock(audiomock_daemon.socket_path, device=device)
 
     existing = {d.name for d in audiomock_daemon.devices()}

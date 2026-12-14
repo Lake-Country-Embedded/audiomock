@@ -11,12 +11,17 @@ from audiomock.pytest_plugin import host_node_name, resolve_node_name, select_du
 
 
 class _Config:
-    def __init__(self, node=None, host=None):
-        self._opts = {"--audiomock-node": node, "--host": host}
+    def __init__(self, node=None, host=None, prefix=None, ini_prefix="dut-"):
+        self._opts = {"--audiomock-node": node, "--host": host,
+                      "--audiomock-node-prefix": prefix}
+        self._ini = {"audiomock_node_prefix": ini_prefix}
 
     def getoption(self, name, default=None):
         value = self._opts.get(name)
         return default if value is None else value
+
+    def getini(self, name):
+        return self._ini[name]
 
 
 def test_host_node_name():
@@ -81,12 +86,32 @@ def test_explicit_option_wins_without_listing(monkeypatch):
 
 
 def test_default_uses_the_running_node(monkeypatch):
-    monkeypatch.setattr(pytest_plugin, "list_dut_nodes", lambda: ["dut-alphaq"])
+    monkeypatch.setattr(pytest_plugin, "list_dut_nodes", lambda prefix: ["dut-alphaq"])
     assert resolve_node_name(_Config(host="board-0032.local")) == "dut-alphaq"
 
 
 def test_default_fails_the_test_when_ambiguous(monkeypatch):
     monkeypatch.setattr(pytest_plugin, "list_dut_nodes",
-                        lambda: ["dut-alphaq", "dut-betaq"])
+                        lambda prefix: ["dut-alphaq", "dut-betaq"])
     with pytest.raises(pytest.fail.Exception, match="--audiomock-node"):
         resolve_node_name(_Config(host="board-0032.local"))
+
+
+def test_custom_prefix_from_ini_and_option(monkeypatch):
+    seen = []
+
+    def fake_list(prefix):
+        seen.append(prefix)
+        return ["lab-alphaq", "lab-board-0032"]
+
+    monkeypatch.setattr(pytest_plugin, "list_dut_nodes", fake_list)
+    assert resolve_node_name(
+        _Config(host="board-0032.local", ini_prefix="lab-")) == "lab-board-0032"
+    assert resolve_node_name(
+        _Config(host="board-0032.local", prefix="lab-", ini_prefix="other-")) == "lab-board-0032"
+    assert seen == ["lab-", "lab-"]
+
+
+def test_host_node_name_with_custom_prefix():
+    assert host_node_name("board-0001.local", "lab-") == "lab-board-0001"
+    assert select_dut_node(None, ["lab-x"], "lab-") == "lab-x"

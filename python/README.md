@@ -4,8 +4,8 @@ Drive [audiomock](../README.md) from Python, and from pytest.
 
 audiomock links a virtual PipeWire source/sink pair to a running QEMU DUT, so the
 host can inject audio into the guest's microphone / line-in and capture whatever
-the guest plays. a VM launcher already names the emulator's PipeWire
-node `dut-<nick>` for exactly this purpose.
+the guest plays. Start each emulator with its PipeWire node named
+`dut-<name>` (`PIPEWIRE_PROPS='{ node.name = dut-<name> }'`) so the plugin can find it.
 
 ## Install
 
@@ -15,6 +15,19 @@ pip install -e tools/audiomock/python
 
 Installing registers a `pytest11` plugin, so the fixtures below are available
 with no conftest wiring.
+
+### Node naming
+
+Without `--audiomock-node`, the plugin looks for running PipeWire nodes whose
+names start with a prefix, `dut-` by default. Projects that name their nodes
+differently set it once in their pytest config:
+
+```ini
+[pytest]
+audiomock_node_prefix = myvm-
+```
+
+or per run with `--audiomock-node-prefix`.
 
 ## Why the socket, not the CLI
 
@@ -51,7 +64,7 @@ mock.stop()
 | Fixture | Scope | What it gives you |
 |---|---|---|
 | `audiomock_daemon` | session | A reachable daemon, or a clean skip |
-| `audiomock_node_name` | session | The DUT's PipeWire node: `--audiomock-node`, else the running `dut-*` node derived from `--host`, else the only running `dut-*` node |
+| `audiomock_node_name` | session | The DUT's PipeWire node: `--audiomock-node`, else the running `<prefix>*` node derived from `--host`, else the only running `<prefix>*` node |
 | `dut_audio` | session | A device pair exclusively linked to the DUT, torn down afterwards |
 | `dut_audio_capture` | function | `factory(seconds=6, name="out.wav")` → capture context manager |
 

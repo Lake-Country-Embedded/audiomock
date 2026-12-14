@@ -1,8 +1,8 @@
 """Python bindings for audiomock, the virtual audio device daemon.
 
 Injects audio into an emulated DUT's microphone/line-in and captures what it
-plays, by linking a PipeWire source/sink pair to the QEMU node that
-a VM launcher already names ``dut-<nickname>``.
+plays, by linking a PipeWire source/sink pair to the emulator's QEMU node
+(named e.g. ``dut-<name>`` through ``PIPEWIRE_PROPS``).
 
 Talks the daemon's ``AF_UNIX`` protocol directly rather than shelling out to the
 CLI, so failures arrive as messages instead of exit code 1.

@@ -2,8 +2,8 @@
 
 audiomock links a virtual source/sink pair into the PipeWire graph alongside a
 running QEMU DUT, so the host can inject audio into the guest's microphone and
-capture what the guest plays. a VM launcher already names the
-emulator's PipeWire node ``dut-<nick>`` for exactly this purpose.
+capture what the guest plays. Name the emulator's PipeWire node (e.g.
+``dut-<name>`` through ``PIPEWIRE_PROPS``) so it can be targeted.
 
 Three things this wrapper does that raw calls do not, all of them lessons from
 the tool's failure modes:
@@ -161,7 +161,7 @@ class AudioMock:
             raise AudioMockError(
                 f"no PipeWire links created for device {name!r} matching "
                 f"{node_pattern!r}. Is the DUT running with audio enabled "
-                f"(a VM launcher without --no-audio)? Captures would "
+                f"(an emulator started without audio)? Captures would "
                 f"be silent and would pass anyway."
             )
         return result

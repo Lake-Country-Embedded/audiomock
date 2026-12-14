@@ -101,8 +101,9 @@ PIPEWIRE_PROPS='{ node.name = dut-myvm }' qemu-system-aarch64 ...
 audiomock link --device default --qemu-node dut-myvm --exclusive
 ```
 
-In this repo a VM launcher does this automatically, naming each
-DUT's node `dut-<nickname>`.
+A VM launcher script can do this for you, giving each VM a node such as
+`dut-<name>`. The pytest plugin looks for that prefix (see
+[python/README.md](python/README.md)).
 
 ## CLI reference
 
