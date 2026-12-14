@@ -150,7 +150,29 @@ enum Commands {
         device: String,
     },
 
-    /// Stop active playback/tone on a device
+    /// Simulate an acoustic echo path: mix the sink audio back into the
+    /// source, delayed and attenuated, on top of whatever the source plays
+    Echo {
+        /// Target device pair
+        #[arg(long, default_value = "default")]
+        device: String,
+        /// One copy of the sink audio as DELAY_MS:GAIN_DB (total delay);
+        /// repeat for reflections, e.g. --tap 40:-12 --tap 95:-24
+        #[arg(long = "tap", value_parser = commands::echo::parse_tap)]
+        taps: Vec<audiomock_proto::device::EchoTap>,
+        /// Soft-saturate the sink audio first, as a loudspeaker driven hard
+        /// does; higher is more distortion (dB of drive)
+        #[arg(long)]
+        drive_db: Option<f64>,
+        /// Add white noise to the source at this RMS level (dBFS)
+        #[arg(long, allow_hyphen_values = true)]
+        noise_dbfs: Option<f64>,
+        /// Turn the echo path off
+        #[arg(long, conflicts_with_all = ["taps", "drive_db", "noise_dbfs"])]
+        off: bool,
+    },
+
+    /// Stop active playback/tone on a device (the echo path stays on)
     Stop {
         /// Target device pair
         #[arg(long, default_value = "default")]
@@ -270,6 +292,16 @@ async fn main() -> Result<()> {
         }
         Commands::Unlink { device } => {
             commands::link::unlink(&socket_path, device, json_output).await
+        }
+        Commands::Echo {
+            device,
+            taps,
+            drive_db,
+            noise_dbfs,
+            off,
+        } => {
+            commands::echo::run(&socket_path, device, taps, drive_db, noise_dbfs, off, json_output)
+                .await
         }
         Commands::Loopback { device } => {
             commands::loopback::run(&socket_path, device, json_output).await

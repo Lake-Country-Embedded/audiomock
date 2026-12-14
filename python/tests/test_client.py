@@ -257,3 +257,34 @@ def test_default_socket_follows_xdg_runtime_dir(monkeypatch, tmp_path):
 
 def test_normalize_is_case_insensitive():
     assert _normalize("WAV", ("Wav", "Flac", "Ogg"), "format") == "Wav"
+
+
+# --- echo path --------------------------------------------------------------
+
+def test_echo_sends_taps_and_options(client):
+    mock = client({"type": "EchoSet", "device": "dut", "enabled": True})
+    mock.echo([(40, -12), (95.5, -24)], drive_db=6.0, noise_dbfs=-60.0)
+    assert mock.transport.requests == [{
+        "type": "Echo",
+        "device": "dut",
+        "taps": [{"delay_ms": 40.0, "gain_db": -12.0}, {"delay_ms": 95.5, "gain_db": -24.0}],
+        "drive_db": 6.0,
+        "noise_dbfs": -60.0,
+    }]
+
+
+def test_echo_off(client):
+    mock = client({"type": "EchoSet", "device": "dut", "enabled": False})
+    mock.echo_off()
+    assert mock.transport.requests == [{"type": "EchoOff", "device": "dut"}]
+
+
+def test_status_reports_echo_path():
+    raw = dict(STATUS_PAYLOAD["devices"][0])
+    raw["echo"] = {"taps": [{"delay_ms": 60.0, "gain_db": -6.0}], "drive_db": None,
+                   "noise_dbfs": -55.0, "base_delay_ms": 42.7, "underruns": 0}
+    echo = DeviceInfo.from_json(raw).echo
+    assert echo is not None
+    assert echo.taps == [(60.0, -6.0)]
+    assert echo.noise_dbfs == -55.0 and echo.underruns == 0
+    assert DeviceInfo.from_json(STATUS_PAYLOAD["devices"][0]).echo is None

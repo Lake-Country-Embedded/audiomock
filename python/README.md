@@ -121,6 +121,19 @@ the sink captures the *guest's* speaker, and loopback routes sink back into
 source so a guest hears itself — never source to sink. A daemon-only capture is
 correctly empty; end-to-end audio verification needs a linked DUT.
 
+## Echo path
+
+```python
+mock.echo([(60, -10), (140, -24)], drive_db=6.0, noise_dbfs=-65.0)  # (delay_ms, gain_db)
+mock.play("near_end_speech.wav")      # mixed on top of the echo: double talk
+mock.echo([(90, -6)])                 # change the path mid-call
+info = mock.device_info()             # info.echo.underruns should stay 0
+mock.echo_off()
+```
+
+`stop()` leaves the echo path on; `echo_off()` ends it. See the top-level
+README for what each parameter models.
+
 ## Tests
 
 ```bash

@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod echo;
 pub mod generate;
 pub mod link;
 pub mod loopback;

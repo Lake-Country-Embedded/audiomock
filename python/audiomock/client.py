@@ -30,7 +30,7 @@ import logging
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from .protocol import AudioMockError, DaemonUnavailable, default_socket_path, request
 from .results import Capture, DeviceInfo, LinkResult, Status
@@ -300,6 +300,40 @@ class AudioMock:
         as a scheduling cycle and feeds silence.
         """
         self._call({"type": "Loopback", "device": self._device(device)})
+
+    def echo(
+        self,
+        taps: Sequence[Tuple[float, float]],
+        *,
+        device: Optional[str] = None,
+        drive_db: Optional[float] = None,
+        noise_dbfs: Optional[float] = None,
+    ) -> None:
+        """Simulate an acoustic echo path from the pair's sink to its source.
+
+        Each tap is ``(delay_ms, gain_db)``: one copy of the guest's speaker
+        output, delayed and attenuated, mixed into its mic on top of whatever
+        :meth:`play` or :meth:`generate` injects there, so near-end talk and
+        echo can overlap. ``drive_db`` soft-saturates the speaker audio first
+        (a loudspeaker driven hard); ``noise_dbfs`` adds white noise at that
+        RMS level. Calling it again changes the path in place, which models an
+        echo path change mid-call.
+
+        The path is independent of jobs: :meth:`stop` leaves it on and
+        :meth:`echo_off` ends it. A tap shorter than the reported
+        ``base_delay_ms`` plays at that delay.
+        """
+        self._call({
+            "type": "Echo",
+            "device": self._device(device),
+            "taps": [{"delay_ms": float(d), "gain_db": float(g)} for d, g in taps],
+            "drive_db": drive_db,
+            "noise_dbfs": noise_dbfs,
+        })
+
+    def echo_off(self, *, device: Optional[str] = None) -> None:
+        """Turn off the echo path set by :meth:`echo`."""
+        self._call({"type": "EchoOff", "device": self._device(device)})
 
     def stop(self, *, device: Optional[str] = None) -> None:
         """Stop whatever the device is doing.

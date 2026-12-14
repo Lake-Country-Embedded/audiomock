@@ -1523,3 +1523,268 @@ async fn test_stop_clears_both_source_and_sink() -> Result<()> {
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Echo path
+// ---------------------------------------------------------------------------
+
+/// Two pairs wired back to back with pw-link: `far`'s source feeds `near`'s
+/// sink, and `near`'s source feeds `far`'s sink. Whatever `far` plays reaches
+/// `near` as its guest's "speaker output"; whatever `near` sends (its echo)
+/// lands on `far`'s sink, where it can be recorded.
+struct BackToBack {
+    near: String,
+    far: String,
+}
+
+async fn back_to_back(socket: &str, label: &str) -> Result<BackToBack> {
+    let pid = std::process::id();
+    let pair = BackToBack {
+        near: format!("echo-near-{label}-{pid}"),
+        far: format!("echo-far-{label}-{pid}"),
+    };
+    for name in [&pair.near, &pair.far] {
+        let mut c = TestClient::connect(socket).await?;
+        let resp = c
+            .send(&Request::DevicesCreate {
+                name: name.clone(),
+                source_description: None,
+                sink_description: None,
+                autoconnect: false,
+            })
+            .await?;
+        anyhow::ensure!(matches!(resp, Response::DeviceCreated { .. }), "{resp:?}");
+    }
+    let links = [
+        (format!("audiomock-source-{}", pair.far), format!("audiomock-sink-{}", pair.near)),
+        (format!("audiomock-source-{}", pair.near), format!("audiomock-sink-{}", pair.far)),
+    ];
+    for (out, inp) in &links {
+        for ch in ["FL", "FR"] {
+            let (o, i) = (format!("{out}:output_{ch}"), format!("{inp}:input_{ch}"));
+            // The ports appear a moment after the device is created.
+            let mut linked = false;
+            for _ in 0..40 {
+                if Command::new("pw-link").args([&o, &i]).status()?.success() {
+                    linked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            anyhow::ensure!(linked, "pw-link {o} {i} failed");
+        }
+    }
+    Ok(pair)
+}
+
+async fn send(socket: &str, req: Request) -> Result<Response> {
+    TestClient::connect(socket).await?.send(&req).await
+}
+
+fn tap(delay_ms: f64, gain_db: f64) -> audiomock_proto::device::EchoTap {
+    audiomock_proto::device::EchoTap { delay_ms, gain_db }
+}
+
+/// Power of `freq` in channel 0 (Goertzel), as dB relative to a full-scale sine.
+fn tone_db(samples: &[f32], channels: u16, sample_rate: u32, freq: f64) -> f64 {
+    let mono: Vec<f32> = samples.iter().step_by(channels as usize).copied().collect();
+    if mono.is_empty() {
+        return -200.0;
+    }
+    let w = 2.0 * std::f64::consts::PI * freq / sample_rate as f64;
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in &mono {
+        let s = x as f64 + 2.0 * w.cos() * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    let power = s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2;
+    let amp = 2.0 * power.sqrt() / mono.len() as f64;
+    20.0 * amp.max(1e-10).log10()
+}
+
+/// Onsets of bursts in channel 0: the starts of 5 ms windows that rise above
+/// `threshold` after at least `gap_ms` below it.
+fn burst_onsets(samples: &[f32], channels: u16, sample_rate: u32, threshold: f32, gap_ms: f64) -> Vec<f64> {
+    let mono: Vec<f32> = samples.iter().step_by(channels as usize).copied().collect();
+    let win = (sample_rate as usize) / 200;
+    let mut onsets = Vec::new();
+    let mut quiet_windows = usize::MAX / 2;
+    let need_quiet = (gap_ms / 5.0) as usize;
+    for (i, chunk) in mono.chunks(win).enumerate() {
+        let rms = (chunk.iter().map(|v| v * v).sum::<f32>() / chunk.len() as f32).sqrt();
+        if rms > threshold {
+            if quiet_windows >= need_quiet {
+                onsets.push(i as f64 * 5.0);
+            }
+            quiet_windows = 0;
+        } else {
+            quiet_windows += 1;
+        }
+    }
+    onsets
+}
+
+/// Peak 5 ms RMS within `[from_ms, to_ms)` of channel 0.
+fn peak_rms(samples: &[f32], channels: u16, sample_rate: u32, from_ms: f64, to_ms: f64) -> f32 {
+    let mono: Vec<f32> = samples.iter().step_by(channels as usize).copied().collect();
+    let at = |ms: f64| ((ms / 1000.0) * sample_rate as f64) as usize;
+    let (a, b) = (at(from_ms).min(mono.len()), at(to_ms).min(mono.len()));
+    let win = (sample_rate as usize) / 200;
+    mono[a..b]
+        .chunks(win)
+        .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
+        .fold(0.0, f32::max)
+}
+
+/// A burst played into `near` comes back once per tap, at the tap spacing and
+/// with the tap gains.
+#[tokio::test]
+async fn test_echo_taps_delay_and_attenuate() -> Result<()> {
+    let (_guard, socket) = setup_daemon("echo-taps").await?;
+    let pair = back_to_back(&socket, "taps").await?;
+    let resp = send(&socket, Request::Echo {
+        device: pair.near.clone(),
+        taps: vec![tap(100.0, -6.0), tap(250.0, -18.0)],
+        drive_db: None,
+        noise_dbfs: None,
+    })
+    .await?;
+    assert!(matches!(resp, Response::EchoSet { enabled: true, .. }), "{resp:?}");
+
+    let dir = tempfile::tempdir()?;
+    let burst = dir.path().join("burst.wav").to_str().unwrap().to_string();
+    generate_test_wav(&burst, 1000.0, 0.04, 48000)?;
+    let rec = dir.path().join("echo.wav").to_str().unwrap().to_string();
+    send(&socket, Request::Record {
+        device: pair.far.clone(),
+        file_path: rec.clone(),
+        format: Some(OutputFormat::Wav),
+        duration_secs: Some(1.5),
+        sample_rate: None,
+        channels: None,
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&socket, Request::Play {
+        device: pair.far.clone(),
+        file_path: burst,
+        loop_count: Some(1),
+        volume: 1.0,
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+
+    let samples = decode_audio_file(&rec, 48000, 2)?;
+    let onsets = burst_onsets(&samples, 2, 48000, 0.01, 50.0);
+    assert_eq!(onsets.len(), 2, "expected one echo per tap, got onsets {onsets:?}");
+    let spacing = onsets[1] - onsets[0];
+    assert!((spacing - 150.0).abs() <= 10.0, "taps 150 ms apart, measured {spacing} ms");
+    let first = peak_rms(&samples, 2, 48000, onsets[0], onsets[0] + 60.0);
+    let second = peak_rms(&samples, 2, 48000, onsets[1], onsets[1] + 60.0);
+    let first_db = 20.0 * (first * 2f32.sqrt()).log10();
+    let ratio_db = 20.0 * (second / first).log10();
+    // generate_test_wav's audiotestsrc plays at its default volume, 0.8.
+    let want_db = -6.0 + 20.0 * 0.8f32.log10();
+    assert!((first_db - want_db).abs() <= 1.5, "first tap at {first_db:.1} dB, want {want_db:.1}");
+    assert!((ratio_db + 12.0).abs() <= 1.5, "second tap {ratio_db:.1} dB below the first, want 12");
+
+    let status = send(&socket, Request::Status).await?;
+    let Response::Status { devices, .. } = status else { panic!("{status:?}") };
+    let echo = devices.iter().find(|d| d.name == pair.near).and_then(|d| d.echo.clone());
+    let echo = echo.expect("status should report the echo path");
+    assert_eq!(echo.taps.len(), 2);
+    assert_eq!(echo.underruns, 0, "the echo ring ran dry, so the delay was not steady");
+    Ok(())
+}
+
+/// The echo is added on top of the source job, so near-end audio and echo
+/// overlap (double talk), and Stop ends the job without ending the echo.
+#[tokio::test]
+async fn test_echo_mixes_with_source_job_and_survives_stop() -> Result<()> {
+    let (_guard, socket) = setup_daemon("echo-mix").await?;
+    let pair = back_to_back(&socket, "mix").await?;
+    send(&socket, Request::Echo {
+        device: pair.near.clone(),
+        taps: vec![tap(60.0, -6.0)],
+        drive_db: None,
+        noise_dbfs: None,
+    })
+    .await?;
+    let tone = |device: &str, frequency: f64| Request::Generate {
+        device: device.to_string(),
+        waveform: WaveformKind::Sine,
+        frequency,
+        volume: 0.25,
+        duration_secs: None,
+        continuous: true,
+    };
+    send(&socket, tone(&pair.far, 1000.0)).await?; // far end: echoes back
+    send(&socket, tone(&pair.near, 500.0)).await?; // near end: talks over it
+
+    let dir = tempfile::tempdir()?;
+    let record = |name: &str| Request::Record {
+        device: pair.far.clone(),
+        file_path: dir.path().join(name).to_str().unwrap().to_string(),
+        format: Some(OutputFormat::Wav),
+        duration_secs: Some(0.6),
+        sample_rate: None,
+        channels: None,
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&socket, record("both.wav")).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let both = decode_audio_file(dir.path().join("both.wav").to_str().unwrap(), 48000, 2)?;
+    let echo_db = tone_db(&both, 2, 48000, 1000.0);
+    let near_db = tone_db(&both, 2, 48000, 500.0);
+    // 0.25 is -12 dB; the echo is 6 dB below that.
+    assert!((near_db + 12.0).abs() <= 1.0, "near-end tone at {near_db:.1} dB, want -12");
+    assert!((echo_db + 18.0).abs() <= 1.0, "echo at {echo_db:.1} dB, want -18");
+
+    // Stop on the near pair ends its tone; the far tone keeps echoing.
+    send(&socket, Request::Stop { device: pair.near.clone() }).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send(&socket, record("echo_only.wav")).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let only = decode_audio_file(dir.path().join("echo_only.wav").to_str().unwrap(), 48000, 2)?;
+    assert!(tone_db(&only, 2, 48000, 500.0) < -60.0, "near-end tone should have stopped");
+    assert!((tone_db(&only, 2, 48000, 1000.0) + 18.0).abs() <= 1.0, "echo should survive Stop");
+
+    // EchoOff ends it.
+    let resp = send(&socket, Request::EchoOff { device: pair.near.clone() }).await?;
+    assert!(matches!(resp, Response::EchoSet { enabled: false, .. }), "{resp:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send(&socket, record("off.wav")).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let off = decode_audio_file(dir.path().join("off.wav").to_str().unwrap(), 48000, 2)?;
+    assert!(tone_db(&off, 2, 48000, 1000.0) < -60.0, "echo should be gone after EchoOff");
+    send(&socket, Request::Stop { device: pair.far.clone() }).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_echo_rejects_bad_requests() -> Result<()> {
+    let (_guard, socket) = setup_daemon("echo-bad").await?;
+    let req = |taps, noise_dbfs| Request::Echo {
+        device: "default".to_string(),
+        taps,
+        drive_db: None,
+        noise_dbfs,
+    };
+    for bad in [req(vec![], None), req(vec![tap(900.0, -6.0)], None), req(vec![tap(-1.0, 0.0)], None)] {
+        let resp = send(&socket, bad).await?;
+        assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+    }
+    let resp = send(&socket, Request::Echo {
+        device: "nope".to_string(),
+        taps: vec![tap(50.0, -6.0)],
+        drive_db: None,
+        noise_dbfs: None,
+    })
+    .await?;
+    assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+    // Noise alone is a valid path: mic self-noise with no echo.
+    let resp = send(&socket, req(vec![], Some(-50.0))).await?;
+    assert!(matches!(resp, Response::EchoSet { enabled: true, .. }), "{resp:?}");
+    Ok(())
+}

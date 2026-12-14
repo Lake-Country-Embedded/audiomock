@@ -11,6 +11,7 @@ __all__ = [
     "AudioFormat",
     "Capture",
     "DeviceInfo",
+    "EchoPath",
     "LinkResult",
     "Status",
 ]
@@ -54,6 +55,29 @@ class ActiveJob:
 
 
 @dataclass(frozen=True)
+class EchoPath:
+    """The simulated echo path on a device, as the daemon reports it."""
+
+    taps: List[tuple]  # (delay_ms, gain_db)
+    drive_db: Optional[float]
+    noise_dbfs: Optional[float]
+    base_delay_ms: float
+    underruns: int
+
+    @classmethod
+    def from_json(cls, raw: Any) -> Optional["EchoPath"]:
+        if not raw:
+            return None
+        return cls(
+            taps=[(float(t["delay_ms"]), float(t["gain_db"])) for t in raw.get("taps", [])],
+            drive_db=raw.get("drive_db"),
+            noise_dbfs=raw.get("noise_dbfs"),
+            base_delay_ms=float(raw.get("base_delay_ms", 0.0)),
+            underruns=int(raw.get("underruns", 0)),
+        )
+
+
+@dataclass(frozen=True)
 class DeviceInfo:
     name: str
     source_description: str
@@ -66,6 +90,7 @@ class DeviceInfo:
     source_job: Optional[ActiveJob] = None
     sink_job: Optional[ActiveJob] = None
     sides_known: bool = False
+    echo: Optional[EchoPath] = None
 
     @property
     def busy(self) -> bool:
@@ -86,6 +111,7 @@ class DeviceInfo:
             source_job=ActiveJob.from_json(raw.get("source_job")),
             sink_job=ActiveJob.from_json(raw.get("sink_job")),
             sides_known="source_job" in raw or "sink_job" in raw,
+            echo=EchoPath.from_json(raw.get("echo")),
         )
 
 
