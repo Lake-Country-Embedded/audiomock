@@ -51,7 +51,7 @@ mock.stop()
 | Fixture | Scope | What it gives you |
 |---|---|---|
 | `audiomock_daemon` | session | A reachable daemon, or a clean skip |
-| `audiomock_node_name` | session | The DUT's PipeWire node, from `--audiomock-node` or `--host` |
+| `audiomock_node_name` | session | The DUT's PipeWire node: `--audiomock-node`, else the running `dut-*` node derived from `--host`, else the only running `dut-*` node |
 | `dut_audio` | session | A device pair exclusively linked to the DUT, torn down afterwards |
 | `dut_audio_capture` | function | `factory(seconds=6, name="out.wav")` → capture context manager |
 
