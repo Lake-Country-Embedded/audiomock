@@ -117,14 +117,32 @@ def test_link_can_be_permissive_when_asked(client):
     assert result.linked is False
 
 
+def _devices(source_job=None, sink_job=None, *, split=True):
+    dev = {
+        "name": "dut",
+        "source_description": "Virtual Mic",
+        "sink_description": "Virtual Speaker",
+        "format": {"sample_rate": 48000, "channels": 2, "sample_format": "F32LE"},
+        "active_job": source_job or sink_job,
+    }
+    if split:
+        dev["source_job"] = source_job
+        dev["sink_job"] = sink_job
+    return {"type": "DevicesList", "devices": [dev]}
+
+
+RECORDING = {"Recording": {"file_path": "/tmp/cap.wav"}}
+PLAYBACK = {"Playback": {"file_path": "/tmp/leak.wav", "looping": True, "volume": 1.0}}
+
+
 def test_generate_normalizes_waveform_case(client):
-    mock = client({"type": "GenerateStarted"})
+    mock = client(_devices(), {"type": "GenerateStarted"})
     mock.generate(waveform="sine", frequency=440.0)
-    assert mock.transport.requests[0]["waveform"] == "Sine"
+    assert mock.transport.requests[-1]["waveform"] == "Sine"
 
 
 def test_generate_rejects_an_unknown_waveform(client):
-    mock = client({"type": "GenerateStarted"})
+    mock = client(_devices(), {"type": "GenerateStarted"})
     with pytest.raises(ValueError, match="unknown waveform"):
         mock.generate(waveform="triangle")
 
@@ -132,9 +150,61 @@ def test_generate_rejects_an_unknown_waveform(client):
 def test_play_resolves_the_file_path(client, tmp_path):
     target = tmp_path / "tone.wav"
     target.write_bytes(b"")
-    mock = client({"type": "PlayStarted"})
+    mock = client(_devices(), {"type": "PlayStarted"})
     mock.play(target)
-    assert mock.transport.requests[0]["file_path"] == str(target.resolve())
+    assert mock.transport.requests[-1]["file_path"] == str(target.resolve())
+
+
+def _types(mock):
+    return [r["type"] for r in mock.transport.requests]
+
+
+def test_play_during_a_recording_does_not_stop(client, tmp_path):
+    mock = client(_devices(sink_job=RECORDING), {"type": "PlayStarted"})
+    mock.play(tmp_path / "tone.wav")
+    assert _types(mock) == ["DevicesList", "Play"]
+
+
+def test_leaked_play_is_stopped_when_nothing_records(client, tmp_path):
+    mock = client(_devices(source_job=PLAYBACK), {"type": "Stopped"},
+                  {"type": "PlayStarted"})
+    mock.play(tmp_path / "tone.wav")
+    assert _types(mock) == ["DevicesList", "Stop", "Play"]
+
+
+def test_leaked_play_during_a_recording_is_replaced_not_stopped(client, tmp_path, caplog):
+    # Stop would end the sink's recording too and truncate the capture.
+    mock = client(_devices(source_job=PLAYBACK, sink_job=RECORDING),
+                  {"type": "PlayStarted"})
+    with caplog.at_level("WARNING", logger="audiomock.client"):
+        mock.play(tmp_path / "tone.wav")
+    assert _types(mock) == ["DevicesList", "Play"]
+    assert "recording" in caplog.text
+
+
+def test_leaked_play_fails_loudly_when_asked(client, tmp_path):
+    mock = client(_devices(source_job=PLAYBACK, sink_job=RECORDING))
+    with pytest.raises(AudioMockError, match="Playback job"):
+        mock.play(tmp_path / "tone.wav", on_busy="fail")
+
+
+def test_merged_only_daemon_keeps_the_old_rule(client, tmp_path):
+    mock = client(_devices(sink_job=RECORDING, split=False), {"type": "PlayStarted"})
+    mock.play(tmp_path / "tone.wav")
+    assert _types(mock) == ["DevicesList", "Play"]
+
+    mock = client(_devices(source_job=PLAYBACK, split=False), {"type": "Stopped"},
+                  {"type": "PlayStarted"})
+    mock.play(tmp_path / "tone.wav")
+    assert _types(mock) == ["DevicesList", "Stop", "Play"]
+
+
+def test_device_info_parses_split_jobs():
+    info = DeviceInfo.from_json(_devices(PLAYBACK, RECORDING)["devices"][0])
+    assert info.sides_known and info.recording
+    assert info.source_job == ActiveJob(kind="Playback", detail=PLAYBACK["Playback"])
+    legacy = DeviceInfo.from_json(_devices(PLAYBACK, split=False)["devices"][0])
+    assert not legacy.sides_known and not legacy.recording
 
 
 def test_record_creates_the_parent_directory(client, tmp_path):

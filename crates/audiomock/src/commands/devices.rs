@@ -15,9 +15,14 @@ pub async fn list(socket_path: &str, json_output: bool) -> Result<()> {
                 println!("No device pairs configured.");
             } else {
                 for dev in &devices {
-                    let status = match &dev.active_job {
-                        Some(job) => format!("{job:?}"),
-                        None => "idle".to_string(),
+                    let status = match (&dev.source_job, &dev.sink_job) {
+                        (None, None) => match &dev.active_job {
+                            Some(job) => format!("{job:?}"),
+                            None => "idle".to_string(),
+                        },
+                        (Some(src), None) => format!("source: {src:?}"),
+                        (None, Some(snk)) => format!("sink: {snk:?}"),
+                        (Some(src), Some(snk)) => format!("source: {src:?}, sink: {snk:?}"),
                     };
                     println!(
                         "{:<20} source: {:<30} sink: {:<30} [{}]",

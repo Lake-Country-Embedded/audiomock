@@ -253,7 +253,6 @@ impl DevicePair {
     pub fn info(&self) -> DeviceInfo {
         let src = lock(&self.source_state);
         let snk = lock(&self.sink_state);
-        // Show source active job, or sink active job
         let active_job = src.active_job.clone().or_else(|| snk.active_job.clone());
         DeviceInfo {
             name: self.name.clone(),
@@ -261,6 +260,8 @@ impl DevicePair {
             sink_description: self.sink_description.clone(),
             format: src.format,
             active_job,
+            source_job: src.active_job.clone(),
+            sink_job: snk.active_job.clone(),
         }
     }
 

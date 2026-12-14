@@ -195,34 +195,45 @@ class AudioMock:
         errs on the safe side.
 
         ``on_busy="stop"`` (default) stops the old job and logs it, keeping test
-        runs deterministic while still surfacing the leak. ``on_busy="fail"``
-        raises instead, for callers that would rather not paper over it.
+        runs deterministic while still surfacing the leak. ``Stop`` ends both
+        sides of the pair, though, so while the sink is recording the old
+        source job is left for the new one to replace instead: stopping would
+        cut the capture short. ``on_busy="fail"`` raises instead, for callers
+        that would rather not paper over it.
+
+        Daemons that report only the merged ``active_job`` hide a sink
+        recording behind any source job, so against those a recording can
+        still be cut short here.
         """
         if on_busy not in ("stop", "fail"):
             raise ValueError(f"on_busy must be 'stop' or 'fail', got {on_busy!r}")
 
         name = self._device(device)
-        busy = next(
-            (
-                d
-                for d in self.devices()
-                if d.name == name
-                and d.busy
-                and not (d.active_job is not None and d.active_job.kind == "Recording")
-            ),
-            None,
-        )
-        if busy is None:
+        info = next((d for d in self.devices() if d.name == name), None)
+        if info is None or not info.busy:
+            return
+        if info.sides_known:
+            conflict = info.source_job
+        elif info.active_job is not None and info.active_job.kind != "Recording":
+            conflict = info.active_job
+        else:
+            conflict = None
+        if conflict is None:
             return
 
-        kind = busy.active_job.kind if busy.active_job else "unknown"
         message = (
-            f"audiomock device {name!r} already had a {kind} job running when "
-            f"{what} was requested; it was almost certainly leaked by an earlier "
-            f"run (a looping play outlives the process that started it)"
+            f"audiomock device {name!r} already had a {conflict.kind} job running "
+            f"when {what} was requested; it was almost certainly leaked by an "
+            f"earlier run (a looping play outlives the process that started it)"
         )
         if on_busy == "fail":
             raise AudioMockError(message)
+        if info.recording:
+            logger.warning(
+                "%s -- replacing it without a stop, which would also end the "
+                "recording running on the sink", message,
+            )
+            return
         logger.warning("%s -- stopping it first", message)
         self.stop(device=name)
 

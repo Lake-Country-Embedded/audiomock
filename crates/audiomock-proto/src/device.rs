@@ -8,7 +8,15 @@ pub struct DeviceInfo {
     pub source_description: String,
     pub sink_description: String,
     pub format: AudioFormat,
+    /// The source job if any, else the sink job. Kept for older clients; it
+    /// hides a sink recording while the source is busy.
     pub active_job: Option<ActiveJob>,
+    /// What the source (audio fed to the peer) is doing.
+    #[serde(default)]
+    pub source_job: Option<ActiveJob>,
+    /// What the sink (audio captured from the peer) is doing.
+    #[serde(default)]
+    pub sink_job: Option<ActiveJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,4 +46,19 @@ pub enum ActiveJob {
 pub enum StreamDirection {
     In,
     Out,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_info_without_split_jobs_still_decodes() {
+        let raw = r#"{"name":"d","source_description":"s","sink_description":"k",
+            "format":{"sample_rate":48000,"channels":2,"sample_format":"F32LE"},
+            "active_job":"Loopback"}"#;
+        let info: DeviceInfo = serde_json::from_str(raw).unwrap();
+        assert!(matches!(info.active_job, Some(ActiveJob::Loopback)));
+        assert!(info.source_job.is_none() && info.sink_job.is_none());
+    }
 }
