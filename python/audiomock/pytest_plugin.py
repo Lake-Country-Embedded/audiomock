@@ -6,9 +6,11 @@ available everywhere.
 ``dut_audio`` is the one most tests want: a device pair created for the DUT,
 exclusively linked to its PipeWire node, and torn down afterwards.
 
-The DUT's node name comes from the ``--audiomock-node`` option, or is derived
-from ``--host`` (``vk-mps-xp-aabb01.local`` -> ``vkdut-vk-mps-xp-aabb01``). Pass
-it explicitly when the emulator was started under a different nickname.
+The DUT's node name comes from the ``--audiomock-node`` option. Without it the
+plugin lists the running ``vkdut-*`` PipeWire nodes and uses the one derived
+from ``--host`` (``vk-mps-xp-aabb01.local`` -> ``vkdut-vk-mps-xp-aabb01``) if it
+exists, otherwise the only ``vkdut-*`` node running. With several candidates and
+no match it fails and lists them; pass ``--audiomock-node`` to pick one.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from __future__ import annotations
 import logging
 import subprocess
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, List, Optional
 
 import pytest
 
@@ -37,8 +39,9 @@ def pytest_addoption(parser):
         "--audiomock-node",
         action="store",
         default=None,
-        help="PipeWire node name of the DUT, e.g. vkdut-mps01. Defaults to one "
-             "derived from --host. Must be specific: the pattern is a substring "
+        help="PipeWire node name of the DUT, e.g. vkdut-mps01. Defaults to the "
+             "vkdut-* node derived from --host if it is running, else the only "
+             "running vkdut-* node. Must be specific: the pattern is a substring "
              "match, so 'qemu' matches every running emulator.",
     )
 
@@ -83,24 +86,84 @@ def audiomock_daemon(audiomock_socket) -> AudioMock:
     return client
 
 
-@pytest.fixture(scope="session")
-def audiomock_node_name(request) -> str:
-    """PipeWire node name of the DUT under test."""
-    explicit = request.config.getoption("--audiomock-node")
+DUT_NODE_PREFIX = "vkdut-"
+
+
+def host_node_name(host: str) -> str:
+    """``vk-mps-xp-aabb01.local`` -> ``vkdut-vk-mps-xp-aabb01``."""
+    nickname = str(host).split(".")[0]
+    return nickname if nickname.startswith(DUT_NODE_PREFIX) else f"{DUT_NODE_PREFIX}{nickname}"
+
+
+def list_dut_nodes() -> List[str]:
+    """Names of the running ``vkdut-*`` PipeWire nodes, from their ports.
+
+    Uses ``pw-link``, the same port listing the daemon matches link patterns
+    against. Raises ``RuntimeError`` when PipeWire cannot be queried.
+    """
+    nodes = set()
+    for flag in ("-o", "-i"):
+        try:
+            out = subprocess.run(["pw-link", flag], capture_output=True, text=True,
+                                 timeout=10)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"cannot list PipeWire ports with pw-link: {exc}") from exc
+        if out.returncode != 0:
+            raise RuntimeError(
+                f"pw-link {flag} failed ({out.returncode}): {out.stderr.strip()}"
+            )
+        for line in out.stdout.splitlines():
+            node = line.strip().split(":", 1)[0]
+            if node.startswith(DUT_NODE_PREFIX):
+                nodes.add(node)
+    return sorted(nodes)
+
+
+def select_dut_node(host: Optional[str], nodes: Iterable[str]) -> str:
+    """Pick the DUT node from the running ``vkdut-*`` nodes.
+
+    The node derived from ``host`` wins when it is running; otherwise a single
+    running node is unambiguous. Anything else raises ``LookupError`` with a
+    message naming the candidates.
+    """
+    nodes = sorted(set(nodes))
+    derived = host_node_name(host) if host else None
+    if derived and derived in nodes:
+        return derived
+    if len(nodes) == 1:
+        return nodes[0]
+    if not nodes:
+        raise LookupError(
+            "no vkdut-* PipeWire node is running"
+            + (f" (looked for {derived} from --host)" if derived else "")
+            + ". Is the DUT running with audio enabled? Pass --audiomock-node "
+            "to name its node explicitly."
+        )
+    raise LookupError(
+        f"several vkdut-* PipeWire nodes are running ({', '.join(nodes)})"
+        + (f" and none is {derived} (derived from --host)" if derived else "")
+        + ". Pass --audiomock-node to pick the DUT."
+    )
+
+
+def resolve_node_name(config) -> str:
+    """``--audiomock-node`` if given, else :func:`select_dut_node` over the
+    running nodes. Fails the test with the reason when neither works."""
+    explicit = config.getoption("--audiomock-node")
     if explicit:
         return explicit
 
-    host = request.config.getoption("--host", default=None)
-    if not host:
-        pytest.fail(
-            "cannot infer the DUT's PipeWire node: pass --audiomock-node "
-            "(or --host). Skipping here would hide the tests rather than run them."
-        )
+    host = config.getoption("--host", default=None)
+    try:
+        return select_dut_node(host, list_dut_nodes())
+    except (LookupError, RuntimeError) as exc:
+        pytest.fail(f"cannot infer the DUT's PipeWire node: {exc}")
 
-    # vkdev names the emulator's node vkdut-<nickname>, where the nickname is
-    # the host without its mDNS suffix.
-    nickname = str(host).split(".")[0]
-    return nickname if nickname.startswith("vkdut-") else f"vkdut-{nickname}"
+
+@pytest.fixture(scope="session")
+def audiomock_node_name(request) -> str:
+    """PipeWire node name of the DUT under test."""
+    return resolve_node_name(request.config)
 
 
 def _assert_no_physical_audio(node_name: str) -> None:
