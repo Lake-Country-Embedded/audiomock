@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{OutputFormat, SampleFormat, WaveformKind};
-use crate::device::{DeviceInfo, StreamDirection};
+use crate::device::{DeviceInfo, EchoTap, StreamDirection};
 
 /// Requests sent from CLI to daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +65,21 @@ pub enum Request {
     /// Route a device's sink back into its own source.
     Loopback { device: String },
 
+    /// Turn on, or change, a simulated acoustic echo path: the sink audio,
+    /// delayed and attenuated per tap, mixed into the source on top of any
+    /// job. Independent of jobs; `Stop` leaves it on.
+    Echo {
+        device: String,
+        taps: Vec<EchoTap>,
+        #[serde(default)]
+        drive_db: Option<f64>,
+        #[serde(default)]
+        noise_dbfs: Option<f64>,
+    },
+
+    /// Turn the echo path off.
+    EchoOff { device: String },
+
     /// Link a device pair to PipeWire nodes matching a pattern.
     Link {
         device: String,
@@ -117,6 +132,9 @@ pub enum Response {
 
     /// Loopback started.
     LoopbackStarted { device: String },
+
+    /// Echo path turned on, changed or off.
+    EchoSet { device: String, enabled: bool },
 
     /// Links created or removed.
     Linked {

@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use audiomock_proto::audio::{AudioFormat, OutputFormat, SampleFormat, WaveformKind};
-use audiomock_proto::device::{ActiveJob, DeviceInfo, StreamDirection};
+use audiomock_proto::device::{ActiveJob, DeviceInfo, EchoInfo, StreamDirection};
 use pipewire as pw;
 use pw::spa;
 use pw::spa::pod::Pod;
 use pw::stream::{Stream, StreamFlags, StreamRef};
 
 use super::format;
+use crate::audio::echo::{EchoLine, EchoParams};
 use crate::audio::recorder::Recorder;
 use crate::audio::ring_buffer::RingBuffer;
 
@@ -25,6 +26,10 @@ const LOOPBACK_CAPACITY: usize = 19_200;
 /// level tens of dB below the original. The cushion keeps a whole quantum in
 /// hand so each read is satisfied in full.
 const LOOPBACK_PRIME: usize = 4_800;
+
+/// Echo ring size in seconds of audio: room for the cushion plus scheduling
+/// slack, small enough that a stalled source never plays stale audio.
+const ECHO_RING_SECS: usize = 1;
 
 /// Convert a normalized f32 sample into `fmt` and write it at `dst`.
 #[inline]
@@ -81,6 +86,13 @@ pub struct SourceState {
     /// Ring buffer for stream-in and loopback: written elsewhere, read by the
     /// process callback.
     pub stream_in_buffer: Option<Arc<RingBuffer>>,
+    /// Sink audio for the echo path, fed by the sink callback.
+    pub echo_buffer: Option<Arc<RingBuffer>>,
+    pub echo: Option<EchoLine>,
+    pub echo_underruns: u64,
+    /// Scratch buffers, kept so the callback does not allocate every cycle.
+    mix: Vec<f32>,
+    echo_in: Vec<f32>,
 }
 
 /// Shared state for the virtual sink.
@@ -101,6 +113,8 @@ pub struct SinkState {
     pub stream_out_buffer: Option<Arc<RingBuffer>>,
     /// Ring buffer for loopback: process callback writes, source reads.
     pub loopback_buffer: Option<Arc<RingBuffer>>,
+    /// Ring buffer for the echo path. Fed whatever the sink job is.
+    pub echo_buffer: Option<Arc<RingBuffer>>,
 }
 
 pub struct DevicePair {
@@ -109,6 +123,8 @@ pub struct DevicePair {
     pub sink_description: String,
     pub source_state: Arc<Mutex<SourceState>>,
     pub sink_state: Arc<Mutex<SinkState>>,
+    /// Requested graph quantum, in frames.
+    quantum_frames: usize,
     _source_stream: Stream,
     _sink_stream: Stream,
     // StreamListener is parameterized with () since the state lives in Arc<Mutex>
@@ -141,6 +157,11 @@ impl DevicePair {
             playback_loops_done: 0,
             playback_volume: 1.0,
             stream_in_buffer: None,
+            echo_buffer: None,
+            echo: None,
+            echo_underruns: 0,
+            mix: Vec::new(),
+            echo_in: Vec::new(),
         }));
 
         let sink_state = Arc::new(Mutex::new(SinkState {
@@ -153,6 +174,7 @@ impl DevicePair {
             record_complete: false,
             stream_out_buffer: None,
             loopback_buffer: None,
+            echo_buffer: None,
         }));
 
         // Requested quantum, honoring the configured buffer size.
@@ -243,6 +265,7 @@ impl DevicePair {
             sink_description: sink_desc.to_string(),
             source_state,
             sink_state,
+            quantum_frames: buffer_size.max(1) as usize,
             _source_stream: source_stream,
             _sink_stream: sink_stream,
             _source_listener: source_listener,
@@ -262,6 +285,16 @@ impl DevicePair {
             active_job,
             source_job: src.active_job.clone(),
             sink_job: snk.active_job.clone(),
+            echo: src.echo.as_ref().map(|e| {
+                let p = e.params();
+                EchoInfo {
+                    taps: p.taps.clone(),
+                    drive_db: p.drive_db,
+                    noise_dbfs: p.noise_dbfs,
+                    base_delay_ms: e.base_delay_ms(),
+                    underruns: src.echo_underruns,
+                }
+            }),
         }
     }
 
@@ -424,6 +457,43 @@ impl DevicePair {
         tracing::info!("Started loopback on '{}'", self.name);
     }
 
+    /// Turn on the simulated echo path, or change it if it is already on.
+    ///
+    /// Sink audio is mixed back into the source on top of whatever the source
+    /// job plays, so near-end audio and its echo can overlap (double talk).
+    /// It runs independently of jobs: `stop` leaves it on, `clear_echo` ends it.
+    ///
+    /// The ring between the two callbacks holds two quanta, which is the
+    /// shortest delay a tap can have. Both callbacks run in the same graph
+    /// cycle, so the delay stays put however they are ordered.
+    pub fn set_echo(&mut self, params: EchoParams) {
+        let mut src = lock(&self.source_state);
+        if let Some(line) = src.echo.as_mut() {
+            line.configure(params);
+            tracing::info!("Changed echo path on '{}'", self.name);
+            return;
+        }
+        let fmt = src.format;
+        let channels = fmt.channels as usize;
+        let base_frames = 2 * self.quantum_frames;
+        let rb = RingBuffer::new(fmt.sample_rate as usize * ECHO_RING_SECS * channels);
+        rb.write(&vec![0.0f32; base_frames * channels]);
+        src.echo = Some(EchoLine::new(channels, fmt.sample_rate, base_frames, params));
+        src.echo_buffer = Some(rb.clone());
+        src.echo_underruns = 0;
+        drop(src);
+        lock(&self.sink_state).echo_buffer = Some(rb);
+        tracing::info!("Started echo path on '{}'", self.name);
+    }
+
+    pub fn clear_echo(&mut self) {
+        lock(&self.sink_state).echo_buffer = None;
+        let mut src = lock(&self.source_state);
+        src.echo = None;
+        src.echo_buffer = None;
+        tracing::info!("Stopped echo path on '{}'", self.name);
+    }
+
     pub fn start_recording(
         &mut self,
         file_path: &str,
@@ -512,118 +582,17 @@ fn source_process(stream: &StreamRef, state: &Mutex<SourceState>) {
             }
         };
 
-        match &st.active_job {
-            Some(ActiveJob::Tone { .. }) => {
-                let sample_rate = st.format.sample_rate;
-                let phase_inc = st.tone_frequency / sample_rate as f64;
-                let waveform = st.tone_waveform;
-                let volume = st.tone_volume;
-
-                for i in 0..n_frames {
-                    let sample = match waveform {
-                        WaveformKind::Sine => (st.tone_phase * 2.0 * PI).sin(),
-                        WaveformKind::Square => {
-                            if (st.tone_phase * 2.0 * PI).sin() >= 0.0 {
-                                1.0
-                            } else {
-                                -1.0
-                            }
-                        }
-                        WaveformKind::Sawtooth => {
-                            2.0 * (st.tone_phase - (st.tone_phase + 0.5).floor())
-                        }
-                        WaveformKind::Noise => fastrand_f64() * 2.0 - 1.0,
-                    };
-
-                    let val = (sample * volume as f64) as f32;
-
-                    for c in 0..channels {
-                        let start = i * stride + c * bps;
-                        write_sample(&mut slice[start..start + bps], val, sample_fmt);
-                    }
-
-                    st.tone_phase += phase_inc;
-                    if st.tone_phase >= 1.0 {
-                        st.tone_phase -= 1.0;
-                    }
-                }
-
-                st.tone_samples_produced += n_frames as u64;
-                if let Some(max) = st.tone_duration_samples
-                    && st.tone_samples_produced >= max
-                {
-                    st.active_job = None;
-                }
-            }
-            Some(ActiveJob::Playback { .. }) => {
-                let buf_len = st.playback_buffer.len();
-                if buf_len == 0 {
-                    slice.fill(0);
-                } else {
-                    let vol = st.playback_volume;
-                    'frames: for i in 0..n_frames {
-                        for c in 0..channels {
-                            if st.playback_pos >= buf_len {
-                                match st.playback_loop_count {
-                                    Some(0) => {
-                                        st.playback_pos = 0;
-                                    }
-                                    Some(n) => {
-                                        st.playback_loops_done += 1;
-                                        if st.playback_loops_done >= n {
-                                            fill_silence(
-                                                slice, i, n_frames, channels, stride, bps,
-                                                sample_fmt,
-                                            );
-                                            st.active_job = None;
-                                            break 'frames;
-                                        }
-                                        st.playback_pos = 0;
-                                    }
-                                    None => {
-                                        fill_silence(
-                                            slice, i, n_frames, channels, stride, bps,
-                                            sample_fmt,
-                                        );
-                                        st.active_job = None;
-                                        break 'frames;
-                                    }
-                                }
-                            }
-                            let val = st.playback_buffer[st.playback_pos] * vol;
-                            let start = i * stride + c * bps;
-                            write_sample(&mut slice[start..start + bps], val, sample_fmt);
-                            st.playback_pos += 1;
-                        }
-                    }
-                }
-            }
-            Some(ActiveJob::Streaming {
-                direction: StreamDirection::In,
-            })
-            | Some(ActiveJob::Loopback) => {
-                // Read from the stream-in / loopback ring buffer
-                if let Some(ref rb) = st.stream_in_buffer {
-                    let n_samples = n_frames * channels;
-                    let mut temp = vec![0.0f32; n_samples];
-                    let read = rb.read(&mut temp);
-                    // Underrun pads with silence rather than replaying stale
-                    // ring contents.
-                    temp[read..].fill(0.0);
-                    for (i, &val) in temp.iter().enumerate() {
-                        let start = i * bps;
-                        if start + bps <= slice.len() {
-                            write_sample(&mut slice[start..start + bps], val, sample_fmt);
-                        }
-                    }
-                } else {
-                    slice.fill(0);
-                }
-            }
-            _ => {
-                slice.fill(0);
-            }
+        let n_samples = n_frames * channels;
+        let mut mix = std::mem::take(&mut st.mix);
+        mix.clear();
+        mix.resize(n_samples, 0.0);
+        render_job(&mut st, &mut mix, channels);
+        mix_echo(&mut st, &mut mix);
+        for (i, &val) in mix.iter().enumerate() {
+            let start = i * bps;
+            write_sample(&mut slice[start..start + bps], val, sample_fmt);
         }
+        st.mix = mix;
 
         n_frames
     } else {
@@ -636,22 +605,108 @@ fn source_process(stream: &StreamRef, state: &Mutex<SourceState>) {
     *chunk.size_mut() = (stride * n_frames) as _;
 }
 
-#[inline]
-fn fill_silence(
-    slice: &mut [u8],
-    from_frame: usize,
-    n_frames: usize,
-    channels: usize,
-    stride: usize,
-    bps: usize,
-    fmt: SampleFormat,
-) {
-    for j in from_frame..n_frames {
-        for c in 0..channels {
-            let s = j * stride + c * bps;
-            write_sample(&mut slice[s..s + bps], 0.0, fmt);
+/// Render the source job into `mix` (interleaved, already zeroed).
+fn render_job(st: &mut SourceState, mix: &mut [f32], channels: usize) {
+    let n_frames = mix.len() / channels;
+    match &st.active_job {
+        Some(ActiveJob::Tone { .. }) => {
+            let sample_rate = st.format.sample_rate;
+            let phase_inc = st.tone_frequency / sample_rate as f64;
+            let waveform = st.tone_waveform;
+            let volume = st.tone_volume;
+
+            for i in 0..n_frames {
+                let sample = match waveform {
+                    WaveformKind::Sine => (st.tone_phase * 2.0 * PI).sin(),
+                    WaveformKind::Square => {
+                        if (st.tone_phase * 2.0 * PI).sin() >= 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                    WaveformKind::Sawtooth => {
+                        2.0 * (st.tone_phase - (st.tone_phase + 0.5).floor())
+                    }
+                    WaveformKind::Noise => fastrand_f64() * 2.0 - 1.0,
+                };
+                let val = (sample * volume as f64) as f32;
+                mix[i * channels..(i + 1) * channels].fill(val);
+
+                st.tone_phase += phase_inc;
+                if st.tone_phase >= 1.0 {
+                    st.tone_phase -= 1.0;
+                }
+            }
+
+            st.tone_samples_produced += n_frames as u64;
+            if let Some(max) = st.tone_duration_samples
+                && st.tone_samples_produced >= max
+            {
+                st.active_job = None;
+            }
         }
+        Some(ActiveJob::Playback { .. }) => {
+            let buf_len = st.playback_buffer.len();
+            if buf_len == 0 {
+                return;
+            }
+            let vol = st.playback_volume;
+            for (i, out) in mix.iter_mut().enumerate() {
+                if st.playback_pos >= buf_len {
+                    // Loop only on a frame boundary so channels stay aligned.
+                    if i % channels != 0 {
+                        break;
+                    }
+                    match st.playback_loop_count {
+                        Some(0) => st.playback_pos = 0,
+                        Some(n) => {
+                            st.playback_loops_done += 1;
+                            if st.playback_loops_done >= n {
+                                st.active_job = None;
+                                return;
+                            }
+                            st.playback_pos = 0;
+                        }
+                        None => {
+                            st.active_job = None;
+                            return;
+                        }
+                    }
+                }
+                *out = st.playback_buffer[st.playback_pos] * vol;
+                st.playback_pos += 1;
+            }
+        }
+        Some(ActiveJob::Streaming {
+            direction: StreamDirection::In,
+        })
+        | Some(ActiveJob::Loopback) => {
+            // Underrun leaves the rest silent rather than replaying stale
+            // ring contents.
+            if let Some(ref rb) = st.stream_in_buffer {
+                rb.read(mix);
+            }
+        }
+        _ => {}
     }
+}
+
+/// Add the echo of the sink audio into `mix`.
+fn mix_echo(st: &mut SourceState, mix: &mut [f32]) {
+    let Some(rb) = st.echo_buffer.clone() else {
+        return;
+    };
+    let mut input = std::mem::take(&mut st.echo_in);
+    input.clear();
+    input.resize(mix.len(), 0.0);
+    if rb.read(&mut input) < mix.len() {
+        st.echo_underruns += 1;
+    }
+    if let Some(line) = st.echo.as_mut() {
+        line.process(&input, mix);
+    }
+    st.echo_in = input;
 }
 
 fn sink_process(stream: &StreamRef, state: &Mutex<SinkState>) {
@@ -682,7 +737,7 @@ fn sink_process(stream: &StreamRef, state: &Mutex<SinkState>) {
             Ok(s) => s,
             Err(_) => return, // Skip this buffer; command in progress
         };
-        if st.active_job.is_some() {
+        if st.active_job.is_some() || st.echo_buffer.is_some() {
             // Use the actual data size from the chunk, not the full buffer capacity
             let n_samples = if chunk_size > 0 {
                 chunk_size / bps
@@ -705,6 +760,10 @@ fn sink_process(stream: &StreamRef, state: &Mutex<SinkState>) {
 
             // Feed the source when looping back
             if let Some(ref rb) = st.loopback_buffer {
+                rb.write(&samples);
+            }
+
+            if let Some(ref rb) = st.echo_buffer {
                 rb.write(&samples);
             }
 

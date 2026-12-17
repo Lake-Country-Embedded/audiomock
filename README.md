@@ -117,6 +117,7 @@ audiomock stream --direction in|out       Raw PCM streaming via stdin/stdout
 audiomock link [--exclusive]              Link peer PipeWire nodes to virtual devices
 audiomock unlink                          Remove every link touching a device pair
 audiomock loopback                        Route a device's sink back into its source
+audiomock echo --tap MS:DB [...]          Simulate an acoustic echo path (see below)
 audiomock stop --device <name>            Stop active job on a device
 ```
 
@@ -138,6 +139,44 @@ this. Both ports belong to one process, so PipeWire treats it as a scheduling
 cycle: the link appears in `pw-link -l` and both nodes report `running`, but
 that node is fed silence from every source, not just the loop. Routing through
 the daemon keeps the two peer nodes unlinked and avoids the cycle entirely.
+
+### Echo path
+
+`echo` simulates the acoustic path from a guest's speaker to its own
+microphone, for testing echo cancellation. The sink audio is delayed and
+attenuated once per tap and mixed into the source **on top of** whatever the
+source is playing, so near-end talk and echo can overlap (double talk):
+
+```bash
+# Direct path at 60 ms / -10 dB plus one reflection, mild speaker distortion
+# and a -65 dBFS noise floor at the mic
+audiomock echo --device dut --tap 60:-10 --tap 140:-24 --drive-db 6 --noise-dbfs -65
+
+# Near-end talk over it
+audiomock play near_end_speech.wav --device dut
+
+# Change the path mid-call (the canceller has to re-converge)
+audiomock echo --device dut --tap 90:-6
+
+audiomock echo --device dut --off
+```
+
+- `--tap DELAY_MS:GAIN_DB` is the total delay from sink to source. The ring
+  between the two callbacks holds two graph quanta, which is the shortest delay
+  a tap can have (`status` shows it as the minimum delay); shorter taps play at
+  that delay.
+- `--drive-db` soft-saturates (tanh) the sink audio before the taps, the way a
+  loudspeaker driven hard does. A linear canceller cannot remove that part.
+- `--noise-dbfs` adds white noise at that RMS level.
+- Calling `echo` again changes the path in place; audio already in flight
+  keeps its old delay.
+- The path is independent of jobs: `stop` leaves it on, `echo --off` ends it.
+  The sink can record at the same time.
+- `status` reports `underruns`: source cycles that found less sink audio than
+  they needed. Nonzero means the delay was not steady during that time.
+
+Unlike `loopback`, which hands the whole source to the sink audio, the echo
+path is additive and does not take either side's job.
 
 ## Configuration
 

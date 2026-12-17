@@ -57,6 +57,12 @@ pub enum PwCommand {
         device: String,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
+    /// `None` turns the echo path off.
+    SetEcho {
+        device: String,
+        params: Option<crate::audio::echo::EchoParams>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     StartStream {
         device: String,
         direction: StreamDirection,

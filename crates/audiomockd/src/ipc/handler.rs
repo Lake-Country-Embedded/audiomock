@@ -275,6 +275,38 @@ pub async fn handle_request(
             }
         }
 
+        Request::Echo {
+            device,
+            taps,
+            drive_db,
+            noise_dbfs,
+        } => {
+            if let Some(t) = taps
+                .iter()
+                .find(|t| !(0.0..=500.0).contains(&t.delay_ms) || !t.gain_db.is_finite())
+            {
+                return Response::Error {
+                    message: format!(
+                        "echo tap {} ms / {} dB out of range: delay must be 0-500 ms",
+                        t.delay_ms, t.gain_db
+                    ),
+                };
+            }
+            if taps.is_empty() && noise_dbfs.is_none() {
+                return Response::Error {
+                    message: "echo needs at least one tap or a noise level".to_string(),
+                };
+            }
+            let params = crate::audio::echo::EchoParams {
+                taps,
+                drive_db,
+                noise_dbfs,
+            };
+            set_echo(st, device, Some(params)).await
+        }
+
+        Request::EchoOff { device } => set_echo(st, device, None).await,
+
         Request::Link {
             device,
             pattern,
@@ -342,5 +374,31 @@ pub async fn handle_request(
                 },
             }
         }
+    }
+}
+
+async fn set_echo(
+    st: tokio::sync::MutexGuard<'_, DaemonState>,
+    device: String,
+    params: Option<crate::audio::echo::EchoParams>,
+) -> Response {
+    let enabled = params.is_some();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Err(e) = st.pw_handle.send(PwCommand::SetEcho {
+        device: device.clone(),
+        params,
+        reply: tx,
+    }) {
+        return Response::Error {
+            message: format!("Failed to send command: {e}"),
+        };
+    }
+    drop(st);
+    match rx.await {
+        Ok(Ok(())) => Response::EchoSet { device, enabled },
+        Ok(Err(e)) => Response::Error { message: e },
+        Err(e) => Response::Error {
+            message: format!("Channel error: {e}"),
+        },
     }
 }

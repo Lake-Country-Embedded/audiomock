@@ -21,7 +21,7 @@ project's DSP helpers on the captured WAV.
 
 from .client import AudioMock
 from .protocol import AudioMockError, DaemonUnavailable, default_socket_path
-from .results import ActiveJob, AudioFormat, Capture, DeviceInfo, LinkResult, Status
+from .results import ActiveJob, AudioFormat, Capture, DeviceInfo, EchoPath, LinkResult, Status
 
 __version__ = "0.1.0"
 
@@ -33,6 +33,7 @@ __all__ = [
     "Capture",
     "DaemonUnavailable",
     "DeviceInfo",
+    "EchoPath",
     "LinkResult",
     "Status",
     "default_socket_path",

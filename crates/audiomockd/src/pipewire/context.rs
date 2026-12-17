@@ -252,6 +252,23 @@ fn process_command(
             }
         }
 
+        PwCommand::SetEcho {
+            device,
+            params,
+            reply,
+        } => {
+            let mut devs = devices.borrow_mut();
+            if let Some(dev) = devs.get_mut(&device) {
+                match params {
+                    Some(p) => dev.set_echo(p),
+                    None => dev.clear_echo(),
+                }
+                let _ = reply.send(Ok(()));
+            } else {
+                let _ = reply.send(Err(format!("Device '{device}' not found")));
+            }
+        }
+
         PwCommand::StartStream {
             device,
             direction,

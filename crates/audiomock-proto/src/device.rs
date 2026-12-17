@@ -17,6 +17,32 @@ pub struct DeviceInfo {
     /// What the sink (audio captured from the peer) is doing.
     #[serde(default)]
     pub sink_job: Option<ActiveJob>,
+    /// The simulated echo path, when one is on. It runs alongside any job.
+    #[serde(default)]
+    pub echo: Option<EchoInfo>,
+}
+
+/// One copy of the sink audio in the echo path.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EchoTap {
+    /// Total delay from sink to source, in ms.
+    pub delay_ms: f64,
+    /// Gain of this copy, in dB.
+    pub gain_db: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EchoInfo {
+    pub taps: Vec<EchoTap>,
+    /// Soft-saturation drive applied before the taps, in dB.
+    pub drive_db: Option<f64>,
+    /// White noise added to the source, in dBFS RMS.
+    pub noise_dbfs: Option<f64>,
+    /// Shortest delay a tap can have; shorter taps are played at this delay.
+    pub base_delay_ms: f64,
+    /// Source cycles that found less sink audio than they needed. Nonzero
+    /// means the echo delay was not steady.
+    pub underruns: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
